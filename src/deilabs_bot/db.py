@@ -110,6 +110,27 @@ def update_current_status(
 ) -> None:
     init_db()
     with closing(_connect()) as conn:
+        existing = conn.execute(
+            """
+            SELECT status, last_entered_at
+            FROM current_status
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+
+        previous_status = existing["status"] if existing else None
+        previous_entered_at = existing["last_entered_at"] if existing else None
+        resolved_entered_at = last_entered_at
+
+        if status == "inside":
+            if previous_status == "inside" and previous_entered_at:
+                resolved_entered_at = previous_entered_at
+        elif status == "outside":
+            resolved_entered_at = None
+        elif status == "unknown":
+            resolved_entered_at = previous_entered_at
+
         conn.execute(
             """
             INSERT INTO current_status (user_id, username, status, lab_name, last_entered_at, updated_at)
@@ -121,7 +142,7 @@ def update_current_status(
                 last_entered_at=excluded.last_entered_at,
                 updated_at=datetime('now')
             """,
-            (user_id, username, status, lab_name, last_entered_at),
+            (user_id, username, status, lab_name, resolved_entered_at),
         )
         conn.commit()
 

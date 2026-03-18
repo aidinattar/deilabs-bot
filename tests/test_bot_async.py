@@ -232,10 +232,10 @@ def test_morning_ping_job_sends_only_to_users_not_inside(monkeypatch):
 
     result = asyncio.run(bot.morning_ping_job(context))
 
-    assert calls == [("10", "u10"), ("11", None)]
+    assert calls == [("11", None)]
     assert len(fake_bot.sent_messages) == 1
     assert fake_bot.sent_messages[0][0] == 11
-    assert result["checked"] == 2
+    assert result["checked"] == 1
     assert result["skipped_inside"] == 1
 
 
@@ -256,6 +256,11 @@ def test_midday_status_job_calls_auto_update(monkeypatch):
     context = SimpleNamespace(bot=FakeBot(payload={}))
     monkeypatch.setattr(bot, "_is_auto_check_window_now", lambda: True)
     monkeypatch.setattr(bot, "get_known_users", lambda: {"20": "u20", "21": None})
+    monkeypatch.setattr(
+        bot,
+        "list_current_status_snapshot",
+        lambda: [("20", "u20", "inside", "LAB-I", "2026-02-07T09:00:00", "2026-02-07 09:00:01")],
+    )
     calls = []
 
     async def fake_auto(uid, username):
@@ -264,9 +269,9 @@ def test_midday_status_job_calls_auto_update(monkeypatch):
     monkeypatch.setattr(bot, "_auto_status_update", fake_auto)
     result = asyncio.run(bot.midday_status_job(context))
 
-    assert ("20", "u20") in calls
-    assert ("21", None) in calls
-    assert result["checked"] == 2
+    assert calls == [("21", None)]
+    assert result["checked"] == 1
+    assert result["skipped_inside"] == 1
 
 
 def test_midday_status_job_skips_outside_window(monkeypatch):

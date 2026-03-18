@@ -73,6 +73,46 @@ def test_update_current_status_upsert_and_reset(tmp_path, monkeypatch):
     assert row_after == ("outside", None, None)
 
 
+def test_update_current_status_preserves_entered_until_state_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "deilabs.sqlite3")
+    monkeypatch.setattr(db, "_INITIALIZED", False)
+    db.init_db(force=True)
+
+    first_entered = "2026-02-07T09:00:00+00:00"
+    second_entered = "2026-02-07T10:00:00+00:00"
+    third_entered = "2026-02-07T11:00:00+00:00"
+
+    db.update_current_status("1", "alice", "inside", "LAB-A", first_entered)
+    db.update_current_status("1", "alice", "inside", "LAB-A", second_entered)
+
+    with sqlite3.connect(db.DB_PATH) as conn:
+        row_inside = conn.execute(
+            "SELECT status, last_entered_at FROM current_status WHERE user_id = '1'"
+        ).fetchone()
+    assert row_inside == ("inside", first_entered)
+
+    db.update_current_status("1", "alice", "unknown", "", None)
+    with sqlite3.connect(db.DB_PATH) as conn:
+        row_unknown = conn.execute(
+            "SELECT status, last_entered_at FROM current_status WHERE user_id = '1'"
+        ).fetchone()
+    assert row_unknown == ("unknown", first_entered)
+
+    db.update_current_status("1", "alice", "inside", "LAB-A", third_entered)
+    with sqlite3.connect(db.DB_PATH) as conn:
+        row_reentered = conn.execute(
+            "SELECT status, last_entered_at FROM current_status WHERE user_id = '1'"
+        ).fetchone()
+    assert row_reentered == ("inside", third_entered)
+
+    db.update_current_status("1", "alice", "outside", "", None)
+    with sqlite3.connect(db.DB_PATH) as conn:
+        row_outside = conn.execute(
+            "SELECT status, last_entered_at FROM current_status WHERE user_id = '1'"
+        ).fetchone()
+    assert row_outside == ("outside", None)
+
+
 def test_list_current_status_users(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "deilabs.sqlite3")
     monkeypatch.setattr(db, "_INITIALIZED", False)

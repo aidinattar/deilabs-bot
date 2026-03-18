@@ -529,7 +529,8 @@ async def admin_action_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.edit_message_text("Running status check for known users...")
         result = await _run_status_checks_for_known_users()
         await query.edit_message_text(
-            f"Status check completed. total={result['total']} checked={result['checked']}"
+            f"Status check completed. total={result['total']} checked={result['checked']} "
+            f"skipped_inside={result.get('skipped_inside', 0)}"
         )
         return
 
@@ -877,10 +878,8 @@ async def morning_ping_job(context: ContextTypes.DEFAULT_TYPE):
             "skipped_weekend": skipped_weekend,
         }
 
-    checked = 0
-    for uid, username in users.items():
-        await _auto_status_update(uid, username)
-        checked += 1
+    check_result = await _run_status_checks_for_known_users()
+    checked = check_result["checked"]
 
     snapshot = list_current_status_snapshot()
     status_by_uid = {uid: status for uid, _, status, _, _, _ in snapshot}
@@ -933,13 +932,25 @@ async def morning_ping_job(context: ContextTypes.DEFAULT_TYPE):
 async def _run_status_checks_for_known_users():
     users = get_known_users()
     if not users:
-        return {"total": 0, "checked": 0}
+        return {"total": 0, "checked": 0, "skipped_inside": 0}
+
+    status_by_uid = {
+        uid: status for uid, _, status, _, _, _ in list_current_status_snapshot()
+    }
 
     checked = 0
+    skipped_inside = 0
     for uid, username in users.items():
+        if status_by_uid.get(uid) == "inside":
+            skipped_inside += 1
+            continue
         await _auto_status_update(uid, username)
         checked += 1
-    return {"total": len(users), "checked": checked}
+    return {
+        "total": len(users),
+        "checked": checked,
+        "skipped_inside": skipped_inside,
+    }
 
 
 async def midday_status_job(context: ContextTypes.DEFAULT_TYPE):
