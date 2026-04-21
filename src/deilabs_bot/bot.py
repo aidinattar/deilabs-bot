@@ -336,19 +336,19 @@ def build_lab_keyboard(page: int = 0) -> InlineKeyboardMarkup:
 def run_ensure_presence(user_id: str, lab_name: str) -> str:
     cfg = DeilabsConfig(user_id=user_id, lab_name=lab_name, debug=False)
     client = DeilabsClient(cfg)
-    return client.ensure_presence()
+    return asyncio.run(client.ensure_presence_async())
 
 
 def run_status(user_id: str, lab_name: str) -> str:
     cfg = DeilabsConfig(user_id=user_id, lab_name=lab_name, debug=False)
     client = DeilabsClient(cfg)
-    return client.get_status()
+    return asyncio.run(client.get_status_async())
 
 
 def run_exit(user_id: str, lab_name: str) -> str:
     cfg = DeilabsConfig(user_id=user_id, lab_name=lab_name, debug=False)
     client = DeilabsClient(cfg)
-    return client.leave_lab()
+    return asyncio.run(client.leave_lab_async())
 
 
 def _transient_client_error_message(uid: str) -> str:
