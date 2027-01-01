@@ -3,10 +3,12 @@ services:
     build: .
     container_name: deilabs-bot
     restart: unless-stopped
+    init: true
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       BOT_TIMEZONE: ${BOT_TIMEZONE:-Europe/Rome}
       ADMIN_USER_IDS: ${ADMIN_USER_IDS:-}
+      STATUS_CHECK_INTERVAL_MINUTES: ${STATUS_CHECK_INTERVAL_MINUTES:-5}
       DEILABS_DATA_DIR: /data
     volumes:
       - deilabs-data:/data
@@ -15,9 +17,13 @@ services:
     build: .
     container_name: deilabs-web
     restart: unless-stopped
+    init: true
     command: ["python", "-m", "deilabs_bot.web"]
     environment:
+      BOT_TIMEZONE: ${BOT_TIMEZONE:-Europe/Rome}
+      STATUS_CHECK_INTERVAL_MINUTES: ${STATUS_CHECK_INTERVAL_MINUTES:-5}
       DEILABS_DATA_DIR: /data
+      # Inside the container only; the host side is limited by "ports" below.
       DEILABS_WEB_HOST: 0.0.0.0
       DEILABS_WEB_PORT: ${DEILABS_WEB_PORT:-8080}
       DEILABS_WEB_REFRESH_SECONDS: ${DEILABS_WEB_REFRESH_SECONDS:-300}
@@ -25,7 +31,8 @@ services:
     volumes:
       - deilabs-data:/data
     ports:
-      - "${DEILABS_WEB_PORT:-8080}:${DEILABS_WEB_PORT:-8080}"
+      # The dashboard has no login: keep it on this machine by default.
+      - "${DEILABS_WEB_BIND:-127.0.0.1}:${DEILABS_WEB_PORT:-8080}:${DEILABS_WEB_PORT:-8080}"
 
 volumes:
   deilabs-data:

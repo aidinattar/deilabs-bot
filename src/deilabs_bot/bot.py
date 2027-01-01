@@ -3,6 +3,7 @@ import re
 import json
 import shutil
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone, time, timedelta
 from functools import partial
 from typing import Dict, Optional, Tuple
@@ -15,6 +16,8 @@ from telegram import (
     InlineKeyboardButton,
     ReplyKeyboardMarkup,
 )
+from telegram.error import Forbidden
+from telegram.helpers import escape_markdown
 
 from telegram.ext import (
     ApplicationBuilder,
@@ -26,10 +29,11 @@ from telegram.ext import (
 )
 
 from .config import DeilabsConfig, LAB_IN_OUT_URL
-from .client import DeilabsClient
+from .client import DeilabsClient, shared_browser
 from .logger import Logger
 from .labs   import LAB_CHOICES, LABS_PER_PAGE
 from .prefs import load_prefs, get_lab_for_user, set_lab_for_user, resolve_lab
+from .presence import check_interval_minutes, group_by_lab, load_presence
 from .paths import AUTH_DIR as DEFAULT_AUTH_DIR, UPLOADS_DIR as DEFAULT_UPLOADS_DIR
 from .db import (
     init_db,
@@ -39,6 +43,11 @@ from .db import (
     list_current_status_users,
     list_current_status_snapshot,
     reset_all_statuses,
+    reset_stale_inside,
+    add_session_alert,
+    clear_session_alert,
+    list_session_alerts,
+    set_last_check,
 )
 
 UPLOADS_DIR = DEFAULT_UPLOADS_DIR
@@ -55,12 +64,7 @@ try:
     STATUS_PAGE_SIZE = max(1, int(os.getenv("ADMIN_STATUS_PAGE_SIZE", "10")))
 except ValueError:
     STATUS_PAGE_SIZE = 10
-try:
-    STATUS_CHECK_INTERVAL_MINUTES = max(
-        1, int(os.getenv("STATUS_CHECK_INTERVAL_MINUTES", "5"))
-    )
-except ValueError:
-    STATUS_CHECK_INTERVAL_MINUTES = 5
+STATUS_CHECK_INTERVAL_MINUTES = check_interval_minutes()
 
 AUTO_CHECK_START_MINUTES = 7 * 60 + 30
 AUTO_CHECK_END_MINUTES = 20 * 60
@@ -269,26 +273,27 @@ def _derive_current_state(
     return None
 
 
-async def _auto_status_update(uid: str, username: Optional[str]) -> None:
-    lab = resolve_lab(uid)
-    loop = asyncio.get_running_loop()
-    try:
-        result = await loop.run_in_executor(
-            None,
-            partial(run_status, uid, lab),
-        )
-    except Exception as exc:
-        result = f"Automatic status check failed: {exc}"
+def _is_session_expired_text(status_text: str) -> bool:
+    return "session expired" in status_text.lower()
 
+
+def _record_result(
+    uid: str,
+    username: Optional[str],
+    lab: str,
+    command: str,
+    result: str,
+) -> None:
+    """Store the outcome of a check or command and the resulting user state."""
     log_status_event(
         user_id=uid,
         username=username,
         lab_name=lab,
-        command="auto_status",
+        command=command,
         status_text=result,
         success=_infer_success(result),
     )
-    derived = _derive_current_state(lab, "auto_status", result)
+    derived = _derive_current_state(lab, command, result)
     if derived:
         status_name, derived_lab, entered_at = derived
         update_current_status(
@@ -298,6 +303,68 @@ async def _auto_status_update(uid: str, username: Optional[str]) -> None:
             lab_name=(derived_lab or ""),
             last_entered_at=entered_at,
         )
+        if status_name in ("inside", "outside"):
+            clear_session_alert(uid)
+
+
+async def _auto_status_update(uid: str, username: Optional[str], browser=None) -> str:
+    lab = resolve_lab(uid)
+    client = DeilabsClient(DeilabsConfig(user_id=uid, lab_name=lab), browser=browser)
+    try:
+        result = await client.get_status_async()
+    except Exception as exc:
+        result = f"Automatic status check failed: {exc}"
+
+    _record_result(uid, username, lab, "auto_status", result)
+    return result
+
+
+@asynccontextmanager
+async def _batch_browser():
+    """
+    Yield one browser for a whole round of checks.
+
+    Yields None if it cannot start: each check then tries on its own and
+    reports its own error, so the caller (e.g. the reminder) still completes.
+    """
+    stack = AsyncExitStack()
+    browser = None
+    try:
+        browser = await stack.enter_async_context(shared_browser())
+    except Exception as exc:
+        Logger.log("batch_browser_error", f"Could not start shared browser: {exc}", level="ERROR")
+    try:
+        yield browser
+    finally:
+        try:
+            await stack.aclose()
+        except Exception as exc:
+            Logger.log("batch_browser_error", f"Could not close shared browser: {exc}", level="ERROR")
+
+
+async def _notify_session_expired(telegram_bot, uid: str) -> None:
+    """Tell the user once; retried at the next round only if sending failed."""
+    if uid in list_session_alerts():
+        return
+    text = (
+        "Your DeiLabs session has expired, so /punch will not work until you renew it.\n\n"
+        "Create a new session file and send it here as a document:\n"
+        f"deilabs login --user-id {uid}\n\n"
+        "Automatic checks are paused for you until then."
+    )
+    try:
+        await telegram_bot.send_message(chat_id=int(uid), text=text)
+    except (Forbidden, ValueError):
+        pass  # bot blocked or not a Telegram id: retrying would not help
+    except Exception as exc:
+        Logger.log(
+            "session_alert_error",
+            f"Could not send session alert to {uid}: {exc}",
+            level="ERROR",
+            user_id=uid,
+        )
+        return
+    add_session_alert(uid)
 
 
 def build_lab_keyboard(page: int = 0) -> InlineKeyboardMarkup:
@@ -369,26 +436,27 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lab = get_lab_for_user(uid)
 
     msg = (
-        f"Hi {user.first_name}!\n\n"
+        f"Hi {escape_markdown(user.first_name)}!\n\n"
         f"Your Telegram ID is: `{uid}`.\n\n"
         "Before using this bot, make sure you have already selected your *preferred laboratories* "
         "on the DeiLabs website (Labs in/out → Preferred labs page).\n\n"
         "Then, you must connect your UniPD session once from a machine with a GUI:\n\n"
         f"`deilabs login --user-id {uid}`\n\n"
-        "Once the session file `auth_{uid}.json` is created, just send it here as a *document* "
+        f"Once the session file `auth_{uid}.json` is created, just send it here as a *document* "
         "to upload it.\n\n"
         "After that, you can use the buttons or commands:\n"
         "• `/setlab` – set your default lab\n"
         "• `/status` – check your current status\n"
         "• `/punch` – enter the lab if needed\n"
         "• `/exit` – leave the lab\n"
+        "• `/who` – see who is in the lab today\n"
     )
 
     if lab:
         msg += f"\nCurrent default lab: `{lab}`"
 
     keyboard = ReplyKeyboardMarkup(
-        [["/status", "/punch"], ["/exit", "/setlab"]],
+        [["/status", "/punch"], ["/exit", "/setlab"], ["/who"]],
         resize_keyboard=True,
     )
 
@@ -402,7 +470,7 @@ async def login_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "To connect your UniPD DeiLabs session to this bot, run this command "
         "from a graphical session (or via `ssh -X`) on the machine where the bot runs:\n\n"
         f"`deilabs login --user-id {uid}`\n\n"
-        "After login, grab the generated `auth_{uid}.json` file and send it here as a *document*.\n"
+        f"After login, grab the generated `auth_{uid}.json` file and send it here as a *document*.\n"
         "Once uploaded, you can use /punch, /status, and /exit normally."
     )
     await update.message.reply_markdown(msg)
@@ -527,7 +595,7 @@ async def admin_action_button(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if action == "check":
         await query.edit_message_text("Running status check for known users...")
-        result = await _run_status_checks_for_known_users()
+        result = await _run_status_checks_for_known_users(context.bot)
         await query.edit_message_text(
             f"Status check completed. total={result['total']} checked={result['checked']} "
             f"skipped_inside={result.get('skipped_inside', 0)}"
@@ -641,24 +709,9 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(result)
         return
 
-    log_status_event(
-        user_id=uid,
-        username=user.username,
-        lab_name=lab,
-        command="status",
-        status_text=result,
-        success=_infer_success(result),
-    )
-    derived = _derive_current_state(lab, "status", result)
-    if derived:
-        status_name, derived_lab, entered_at = derived
-        update_current_status(
-            user_id=uid,
-            username=user.username,
-            status=status_name,
-            lab_name=(derived_lab or ""),
-            last_entered_at=entered_at,
-        )
+    _record_result(uid, user.username, lab, "status", result)
+    if _is_session_expired_text(result):
+        add_session_alert(uid)  # the reply below already tells them
 
     await update.message.reply_text(result)
 
@@ -697,24 +750,9 @@ async def punch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(result)
         return
 
-    log_status_event(
-        user_id=uid,
-        username=user.username,
-        lab_name=lab,
-        command="punch",
-        status_text=result,
-        success=_infer_success(result),
-    )
-    derived = _derive_current_state(lab, "punch", result)
-    if derived:
-        status_name, derived_lab, entered_at = derived
-        update_current_status(
-            user_id=uid,
-            username=user.username,
-            status=status_name,
-            lab_name=(derived_lab or ""),
-            last_entered_at=entered_at,
-        )
+    _record_result(uid, user.username, lab, "punch", result)
+    if _is_session_expired_text(result):
+        add_session_alert(uid)  # the reply below already tells them
 
     await update.message.reply_text(result)
 
@@ -753,26 +791,41 @@ async def exit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(result)
         return
 
-    log_status_event(
-        user_id=uid,
-        username=user.username,
-        lab_name=lab,
-        command="exit",
-        status_text=result,
-        success=_infer_success(result),
-    )
-    derived = _derive_current_state(lab, "exit", result)
-    if derived:
-        status_name, derived_lab, entered_at = derived
-        update_current_status(
-            user_id=uid,
-            username=user.username,
-            status=status_name,
-            lab_name=(derived_lab or ""),
-            last_entered_at=entered_at,
-        )
+    _record_result(uid, user.username, lab, "exit", result)
+    if _is_session_expired_text(result):
+        add_session_alert(uid)  # the reply below already tells them
 
     await update.message.reply_text(result)
+
+
+def _format_who(presence: dict) -> str:
+    inside = presence["inside"]
+    if inside:
+        lines = [f"In the lab today ({len(inside)}):"]
+        for lab, people in group_by_lab(inside):
+            lines.append(f"\n{lab}")
+            for person in people:
+                since = f", since {person['since']}" if person["since"] else ""
+                lines.append(f"• {person['name']}{since}")
+    else:
+        lines = ["Nobody has been seen in the lab today."]
+
+    unknown = len(presence["unknown"])
+    if unknown:
+        lines.append(f"\nStatus unknown for {unknown} user{'s' if unknown > 1 else ''}.")
+    if presence["stale"]:
+        lines.append(f"\nThis may be out of date: last check {presence['last_check'] or 'never'}.")
+    lines.append("\nExits are only tracked when made with /exit.")
+    return "\n".join(lines)
+
+
+async def who_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = str(update.effective_user.id)
+    # Anyone can find the bot on Telegram: only connected users see the others.
+    if not _is_admin(uid) and not (AUTH_DIR / f"auth_{uid}.json").exists():
+        await update.message.reply_text("Connect your DeiLabs session first: see /start.")
+        return
+    await update.message.reply_text(_format_who(load_presence()))
 
 
 # ---------------------------------------------------------------------
@@ -826,7 +879,11 @@ async def upload_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     backup_path = final_path.with_suffix(".bak")
     if final_path.exists():
         shutil.copyfile(final_path, backup_path)
+        backup_path.chmod(0o600)
     shutil.copyfile(audit_path, final_path)
+    final_path.chmod(0o600)
+    audit_path.unlink(missing_ok=True)  # a session is a credential: keep one copy
+    clear_session_alert(uid)
     log_session_upload(
         user_id=uid,
         username=user.username,
@@ -878,14 +935,14 @@ async def morning_ping_job(context: ContextTypes.DEFAULT_TYPE):
             "skipped_weekend": skipped_weekend,
         }
 
-    check_result = await _run_status_checks_for_known_users()
+    check_result = await _run_status_checks_for_known_users(context.bot)
     checked = check_result["checked"]
 
     snapshot = list_current_status_snapshot()
     status_by_uid = {uid: status for uid, _, status, _, _, _ in snapshot}
 
     keyboard = ReplyKeyboardMarkup(
-        [["/punch", "/status"], ["/login", "/setlab"]],
+        [["/punch", "/status"], ["/login", "/setlab"], ["/who"]],
         resize_keyboard=True,
     )
     text = (
@@ -893,6 +950,9 @@ async def morning_ping_job(context: ContextTypes.DEFAULT_TYPE):
         "Remember to run /punch when you enter. Need to refresh your session or choose another lab? "
         "Use the buttons below."
     )
+
+    expired = list_session_alerts()
+    expired_note = "\n\nYour DeiLabs session has expired: use /login to renew it before /punch."
 
     sent = 0
     failed = 0
@@ -908,7 +968,11 @@ async def morning_ping_job(context: ContextTypes.DEFAULT_TYPE):
             skipped += 1
             continue
         try:
-            await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text + (expired_note if uid in expired else ""),
+                reply_markup=keyboard,
+            )
             sent += 1
         except Exception as exc:
             failed += 1
@@ -929,36 +993,43 @@ async def morning_ping_job(context: ContextTypes.DEFAULT_TYPE):
     }
 
 
-async def _run_status_checks_for_known_users():
+async def _run_status_checks_for_known_users(telegram_bot):
+    """Check everyone not already inside, sharing one browser for the round."""
     users = get_known_users()
-    if not users:
-        return {"total": 0, "checked": 0, "skipped_inside": 0}
-
     status_by_uid = {
         uid: status for uid, _, status, _, _, _ in list_current_status_snapshot()
     }
+    expired = list_session_alerts()
+    inside = {uid for uid in users if status_by_uid.get(uid) == "inside"}
+    to_check = [uid for uid in users if uid not in inside and uid not in expired]
 
-    checked = 0
-    skipped_inside = 0
-    for uid, username in users.items():
-        if status_by_uid.get(uid) == "inside":
-            skipped_inside += 1
-            continue
-        await _auto_status_update(uid, username)
-        checked += 1
+    if to_check:
+        async with _batch_browser() as browser:
+            for uid in to_check:
+                usable = browser if browser is not None and browser.is_connected() else None
+                result = await _auto_status_update(uid, users[uid], usable)
+                if _is_session_expired_text(result):
+                    await _notify_session_expired(telegram_bot, uid)
+
     return {
         "total": len(users),
-        "checked": checked,
-        "skipped_inside": skipped_inside,
+        "checked": len(to_check),
+        "skipped_inside": len(inside),
     }
 
 
+def _today_start_utc_iso() -> str:
+    midnight = datetime.now(BOT_TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).isoformat()
+
+
 async def midday_status_job(context: ContextTypes.DEFAULT_TYPE):
-    _ = context
+    set_last_check(datetime.now(timezone.utc).isoformat())
+    reset_stale_inside(_today_start_utc_iso())
     if not _is_auto_check_window_now():
         return {"total": len(get_known_users()), "checked": 0}
 
-    return await _run_status_checks_for_known_users()
+    return await _run_status_checks_for_known_users(context.bot)
 
 
 async def weekday_hourly_status_job(context: ContextTypes.DEFAULT_TYPE):
@@ -985,7 +1056,7 @@ async def weekday_hourly_status_job(context: ContextTypes.DEFAULT_TYPE):
             "skipped_window": users_count,
         }
 
-    result = await _run_status_checks_for_known_users()
+    result = await _run_status_checks_for_known_users(context.bot)
     return {**result, "skipped_weekend": 0, "skipped_window": 0}
 
 
@@ -1012,6 +1083,7 @@ def main():
     application.add_handler(CommandHandler("status", status_cmd))
     application.add_handler(CommandHandler("punch", punch_cmd))
     application.add_handler(CommandHandler("exit", exit_cmd))
+    application.add_handler(CommandHandler("who", who_cmd))
     application.add_handler(MessageHandler(filters.Document.ALL, upload_document))
 
     application.add_handler(

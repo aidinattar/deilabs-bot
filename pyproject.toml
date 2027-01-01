@@ -21,6 +21,10 @@ bot = [
     "playwright",
     "python-telegram-bot[job-queue]>=21.0",
 ]
+totem = [
+    "rich>=13",
+    "segno>=1.5",
+]
 dev = [
     "Flask>=3.0",
     "playwright",
@@ -28,6 +32,8 @@ dev = [
     "flake8>=7.0",
     "pylint>=3.0",
     "pytest>=8.0",
+    "rich>=13",
+    "segno>=1.5",
 ]
 
 [tool.setuptools.packages.find]
@@ -36,3 +42,4 @@ where = ["src"]
 [project.scripts]
 deilabs = "deilabs_bot.cli:main"
 deilabs-web = "deilabs_bot.web:main"
+deilabs-totem = "deilabs_bot.totem:main"

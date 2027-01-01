@@ -1,0 +1,26 @@
+# Shows the totem on the Raspberry Pi screen instead of the login prompt.
+# See "Totem" in README.md. Settings are in /etc/deilabs-totem.env.
+[Unit]
+Description=DeiLabs totem
+Wants=network-online.target
+After=network-online.target systemd-user-sessions.service
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+
+[Service]
+User=totem
+EnvironmentFile=/etc/deilabs-totem.env
+Environment=TERM=linux LANG=C.UTF-8 PYTHONUNBUFFERED=1
+ExecStartPre=+/usr/bin/setfont -C /dev/tty1 /usr/share/consolefonts/Uni2-VGA28x16.psf.gz
+ExecStart=/opt/deilabs-totem/bin/deilabs-totem
+Restart=always
+RestartSec=5
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=multi-user.target

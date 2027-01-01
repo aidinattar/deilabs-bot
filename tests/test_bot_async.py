@@ -1,8 +1,32 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
-from deilabs_bot import bot
+import pytest
+
+from deilabs_bot import bot, db
+
+
+class FakeBrowser:
+    def is_connected(self):
+        return True
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    """Fresh database and no real Firefox for every test."""
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "deilabs.sqlite3")
+    db.init_db(force=True)
+    launches = []
+
+    @asynccontextmanager
+    async def fake_shared_browser():
+        launches.append(True)
+        yield FakeBrowser()
+
+    monkeypatch.setattr(bot, "shared_browser", fake_shared_browser)
+    return launches
 
 
 class FakeMessage:
@@ -191,6 +215,8 @@ def test_upload_document_valid_session(monkeypatch, tmp_path):
     assert auth_file.exists()
     assert "Session updated successfully" in msg.texts[-1]
     assert len(upload_calls) == 1
+    assert auth_file.stat().st_mode & 0o777 == 0o600
+    assert list((tmp_path / "uploads" / "999").iterdir()) == []
 
 
 def test_upload_document_rejects_invalid_session(monkeypatch, tmp_path):
@@ -217,8 +243,9 @@ def test_morning_ping_job_sends_only_to_users_not_inside(monkeypatch):
     monkeypatch.setattr(bot, "_is_weekend_now", lambda: False)
     calls = []
 
-    async def fake_auto(uid, username):
+    async def fake_auto(uid, username, browser=None):
         calls.append((uid, username))
+        return "You are not in any lab."
 
     monkeypatch.setattr(bot, "_auto_status_update", fake_auto)
     monkeypatch.setattr(
@@ -263,8 +290,9 @@ def test_midday_status_job_calls_auto_update(monkeypatch):
     )
     calls = []
 
-    async def fake_auto(uid, username):
+    async def fake_auto(uid, username, browser=None):
         calls.append((uid, username))
+        return "You are not in any lab."
 
     monkeypatch.setattr(bot, "_auto_status_update", fake_auto)
     result = asyncio.run(bot.midday_status_job(context))
@@ -280,8 +308,9 @@ def test_midday_status_job_skips_outside_window(monkeypatch):
     monkeypatch.setattr(bot, "get_known_users", lambda: {"20": "u20", "21": None})
     calls = []
 
-    async def fake_auto(uid, username):
+    async def fake_auto(uid, username, browser=None):
         calls.append((uid, username))
+        return "You are not in any lab."
 
     monkeypatch.setattr(bot, "_auto_status_update", fake_auto)
     result = asyncio.run(bot.midday_status_job(context))
@@ -296,7 +325,7 @@ def test_weekday_hourly_status_job_runs_on_weekday(monkeypatch):
     monkeypatch.setattr(bot, "_is_weekend_now", lambda: False)
     monkeypatch.setattr(bot, "_is_auto_check_window_now", lambda: True)
 
-    async def fake_runner():
+    async def fake_runner(_telegram_bot):
         return {"total": 2, "checked": 2}
 
     monkeypatch.setattr(bot, "_run_status_checks_for_known_users", fake_runner)
@@ -315,7 +344,7 @@ def test_weekday_hourly_status_job_skips_on_weekend(monkeypatch):
     run_calls = []
     log_calls = []
 
-    async def fake_runner():
+    async def fake_runner(_telegram_bot):
         run_calls.append(True)
         return {"total": 2, "checked": 2}
 
@@ -338,7 +367,7 @@ def test_weekday_hourly_status_job_skips_outside_window(monkeypatch):
     monkeypatch.setattr(bot, "get_known_users", lambda: {"20": "u20"})
     run_calls = []
 
-    async def fake_runner():
+    async def fake_runner(_telegram_bot):
         run_calls.append(True)
         return {"total": 1, "checked": 1}
 
@@ -445,3 +474,144 @@ def test_admin_action_status_filter_and_pagination(monkeypatch):
     assert "total=1" in query.edits[-1]
     assert "LAB-I" in query.edits[-1]
     assert "LAB-O" not in query.edits[-1]
+
+
+def _fake_status(monkeypatch, results):
+    """Make automatic checks return results[uid]; return the list of checked uids."""
+    checked = []
+
+    class FakeClient:
+        def __init__(self, config, browser=None):
+            self.uid = config.user_id
+
+        async def get_status_async(self):
+            checked.append(self.uid)
+            result = results[self.uid]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    monkeypatch.setattr(bot, "DeilabsClient", FakeClient)
+    monkeypatch.setattr(bot, "get_known_users", lambda: {uid: f"u{uid}" for uid in results})
+    monkeypatch.setattr(bot, "_is_auto_check_window_now", lambda: True)
+    monkeypatch.setattr(bot, "_is_weekend_now", lambda: False)
+    return checked
+
+
+def test_round_uses_one_browser(monkeypatch, isolated):
+    checked = _fake_status(monkeypatch, {str(i): "You are not in any lab." for i in range(1, 6)})
+    asyncio.run(bot.midday_status_job(SimpleNamespace(bot=FakeBot({}))))
+    assert len(checked) == 5
+    assert len(isolated) == 1
+
+
+def test_round_starts_no_browser_when_everyone_is_inside(monkeypatch, isolated):
+    checked = _fake_status(monkeypatch, {"1": "You are already inside the lab."})
+    context = SimpleNamespace(bot=FakeBot({}))
+    asyncio.run(bot.midday_status_job(context))
+    asyncio.run(bot.midday_status_job(context))
+    assert checked == ["1"]
+    assert len(isolated) == 1
+
+
+def test_expired_session_is_notified_once_and_checks_pause(monkeypatch):
+    checked = _fake_status(
+        monkeypatch, {"1": "Session expired: please login again", "2": "You are not in any lab."}
+    )
+    context = SimpleNamespace(bot=FakeBot({}))
+    for _ in range(3):
+        asyncio.run(bot.midday_status_job(context))
+
+    assert [chat for chat, _ in context.bot.sent_messages] == [1]
+    assert "session has expired" in context.bot.sent_messages[0][1]
+    assert checked == ["1", "2", "2", "2"]
+
+    bot.reset_all_statuses()
+    states = {row[0]: row[2] for row in db.list_current_status_snapshot()}
+    assert states == {"1": "unknown", "2": "outside"}
+
+
+def test_expired_session_resumes_after_upload(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(bot, "AUTH_DIR", tmp_path / "auth")
+    db.add_session_alert("999")
+    update, context, _ = _build_update_and_context({"cookies": [{"domain": "dei.unipd.it"}]}, 999)
+    asyncio.run(bot.upload_document(update, context))
+    assert db.list_session_alerts() == set()
+
+
+def test_expired_alert_is_retried_when_telegram_fails(monkeypatch):
+    _fake_status(monkeypatch, {"1": "Session expired: please login again"})
+    context = SimpleNamespace(bot=FakeBot({}))
+    working_send = context.bot.send_message
+
+    async def broken_send(**_kwargs):
+        raise RuntimeError("telegram down")
+
+    context.bot.send_message = broken_send
+    asyncio.run(bot.midday_status_job(context))
+    context.bot.send_message = working_send
+    asyncio.run(bot.midday_status_job(context))
+    assert len(context.bot.sent_messages) == 1
+
+
+def test_network_errors_do_not_look_like_an_expired_session(monkeypatch):
+    checked = _fake_status(monkeypatch, {"1": RuntimeError("Page.goto: Timeout 8000ms exceeded")})
+    context = SimpleNamespace(bot=FakeBot({}))
+    asyncio.run(bot.midday_status_job(context))
+    asyncio.run(bot.midday_status_job(context))
+    assert checked == ["1", "1"]
+    assert context.bot.sent_messages == []
+
+
+def test_reminder_is_sent_even_if_the_browser_cannot_start(monkeypatch):
+    _fake_status(monkeypatch, {"1": RuntimeError("no browser")})
+
+    @asynccontextmanager
+    async def broken_browser():
+        raise RuntimeError("cannot launch")
+        yield
+
+    monkeypatch.setattr(bot, "shared_browser", broken_browser)
+    context = SimpleNamespace(bot=FakeBot({}))
+    result = asyncio.run(bot.morning_ping_job(context))
+    assert result["sent"] == 1
+
+
+def test_who_lists_people_by_lab(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "AUTH_DIR", tmp_path)
+    (tmp_path / "auth_123.json").write_text("{}")
+    now = bot.datetime.now(bot.timezone.utc).isoformat()
+    db.set_last_check(now)
+    db.update_current_status("1", "alice", "inside", "LAB-B", now)
+    db.update_current_status("2", "bob", "inside", "LAB-A", now)
+    db.update_current_status("3", "carol", "outside", "", None)
+    update, context, msg = _build_update_and_context()
+
+    asyncio.run(bot.who_cmd(update, context))
+
+    text = msg.texts[-1]
+    assert "In the lab today (2)" in text
+    assert text.index("LAB-A") < text.index("bob") < text.index("LAB-B") < text.index("alice")
+    assert "carol" not in text
+    assert "out of date" not in text
+
+
+def test_who_is_refused_to_strangers(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "AUTH_DIR", tmp_path)
+    monkeypatch.setattr(bot, "ADMIN_USER_IDS", set())
+    db.update_current_status("1", "alice", "inside", "LAB-B", None)
+    update, context, msg = _build_update_and_context(user_id=666)
+    asyncio.run(bot.who_cmd(update, context))
+    assert "alice" not in msg.texts[-1]
+
+
+def test_start_and_login_show_the_real_file_name():
+    update, context, msg = _build_update_and_context(user_id=42)
+    update.effective_user.first_name = "Test_name"
+    asyncio.run(bot.start(update, context))
+    asyncio.run(bot.login_info(update, context))
+    for text in msg.texts:
+        assert "auth_42.json" in text
+        assert "{uid}" not in text
+    assert "Test\\_name" in msg.texts[0]

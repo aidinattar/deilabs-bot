@@ -4,6 +4,7 @@ Unofficial toolset to manage DeiLabs presence with:
 - a CLI (`deilabs`)
 - a Telegram bot
 - a small web dashboard
+- a full-screen terminal "totem" for a Raspberry Pi
 
 The bot does not know UniPD credentials.
 Authentication is manual and based on a session file (`auth_<user_id>.json`).
@@ -81,6 +82,8 @@ http://127.0.0.1:${DEILABS_WEB_PORT:-8080}
 - `src/deilabs_bot/cli.py`: CLI commands
 - `src/deilabs_bot/bot.py`: Telegram handlers and scheduled jobs
 - `src/deilabs_bot/web.py`: Flask dashboard
+- `src/deilabs_bot/presence.py`: who is in the lab, for `/who` and the dashboard
+- `src/deilabs_bot/totem.py`: terminal totem
 - `src/deilabs_bot/client.py`: Playwright automation
 - `src/deilabs_bot/db.py`: SQLite access and tables
 
@@ -96,7 +99,6 @@ In Docker, persistent data is in volume `deilabs-data` mounted at `/data`.
 
 Stored data:
 - auth files
-- uploaded files
 - logs
 - SQLite DB
 - user preferences
@@ -108,6 +110,8 @@ Do not run `docker compose down -v` unless you want to delete persisted data.
 - `session_uploads`
 - `status_events`
 - `current_status`
+- `session_alerts` (users told that their session expired)
+- `meta` (time of the last automatic check)
 
 Dashboard data comes from `current_status`.
 
@@ -117,7 +121,10 @@ Dashboard data comes from `current_status`.
 - `10:00` (Mon-Fri only):
   - run status check
   - send reminder only to users not already `inside`
-- recurring status check every 5 minutes
+- recurring status check every 5 minutes (Mon-Fri, 07:30-20:00):
+  - one browser is shared by the whole round
+  - users already `inside` are skipped until midnight, so exits made on the website are not seen
+  - when a session expires, the user is told once and skipped until a new file is uploaded
 
 ### Telegram commands
 
@@ -127,6 +134,7 @@ User commands:
 - `/punch`
 - `/exit`
 - `/setlab`
+- `/who`: who is in the lab today (only for users with an uploaded session)
 
 Admin commands:
 - `/admin`
@@ -138,7 +146,53 @@ Admin commands:
 - `/api/status`
 - `/health`
 
+The dashboard has no login, so Docker publishes it on `127.0.0.1` only.
+To reach it from other devices, set `DEILABS_WEB_BIND` to a private address
+(for example the machine's Tailscale IP), never to a public one.
+
+It shows who has been seen in the lab today, grouped by lab, in `BOT_TIMEZONE`,
+and warns when the bot has stopped updating the data. Telegram ids are not shown.
+
 Auto-refresh default: 5 minutes (`DEILABS_WEB_REFRESH_SECONDS=300`).
+
+### Totem
+
+`deilabs-totem` fills a terminal with the time, who has been in the lab today and
+a QR code that opens the bot. It reads `/api/status` every 30 seconds, and says so
+on screen when the server cannot be reached or the bot has stopped. Missing people
+are counted, not named. The screen is black at night (20:00-07:00) and on weekends.
+
+Try it in any terminal, with made-up people:
+
+```bash
+python -m pip install ".[totem]"
+deilabs-totem --demo --bot <bot_username>
+```
+
+On a Raspberry Pi (Raspberry Pi OS Lite, no desktop), from the project folder:
+
+```bash
+sudo apt install python3-venv console-setup-linux
+sudo python3 -m venv /opt/deilabs-totem
+sudo /opt/deilabs-totem/bin/pip install ".[totem]"
+sudo useradd --system --groups tty totem
+sudo tee /etc/deilabs-totem.env <<'END'
+DEILABS_TOTEM_URL=https://<server>.<tailnet>.ts.net
+DEILABS_BOT_USERNAME=<bot_username>
+END
+sudo cp deploy/deilabs-totem.service /etc/systemd/system/
+sudo systemctl disable --now getty@tty1
+sudo systemctl enable --now deilabs-totem
+```
+
+On the server, publish the dashboard to your Tailscale network only:
+
+```bash
+tailscale serve --bg 8080
+```
+
+For a vertical screen, add `fbcon=rotate:1` (or `rotate:3`) to the single line in
+`/boot/firmware/cmdline.txt` and reboot.
 
 ### Environment variables
 
@@ -151,10 +205,15 @@ Scheduler:
 - `STATUS_CHECK_INTERVAL_MINUTES` (default: `5`)
 
 Web:
-- `DEILABS_WEB_HOST` (default: `0.0.0.0`)
+- `DEILABS_WEB_BIND` (Docker only, host address to publish on, default: `127.0.0.1`)
+- `DEILABS_WEB_HOST` (without Docker, default: `127.0.0.1`)
 - `DEILABS_WEB_PORT` (default: `8080`)
 - `DEILABS_WEB_REFRESH_SECONDS` (default: `300`)
 - `DEILABS_WEB_TITLE` (default: `DeiLabs Presence Dashboard`)
+
+Totem:
+- `DEILABS_TOTEM_URL` (default: `http://127.0.0.1:8080`)
+- `DEILABS_BOT_USERNAME` (no QR code if empty)
 
 Paths (optional override):
 - `DEILABS_DATA_DIR`
@@ -163,6 +222,7 @@ Paths (optional override):
 
 - Session generation only: `.[session]`
 - Bot + dashboard runtime: `.[bot]`
+- Totem only: `.[totem]`
 - Development tools + runtime deps: `.[dev]`
 
 ### Local development

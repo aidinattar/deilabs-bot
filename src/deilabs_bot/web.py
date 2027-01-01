@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List
 
 from flask import Flask, jsonify, render_template_string
 
-from .db import list_current_status_snapshot
+from .presence import format_local, group_by_lab, load_presence
 
 PAGE_TEMPLATE = """
 <!doctype html>
@@ -20,205 +19,113 @@ PAGE_TEMPLATE = """
   <title>{{ title }}</title>
   <style>
     :root {
+      color-scheme: light dark;
       --bg: #f5f7fb;
       --card: #ffffff;
       --text: #1b2430;
-      --muted: #6b7280;
-      --online: #0d9488;
-      --offline: #ef4444;
+      --muted: #5b6472;
+      --inside: #0f766e;
       --border: #dbe2ea;
-      --shadow: 0 8px 24px rgba(23, 34, 52, 0.08);
+      --warn-bg: #fff4d6;
+      --warn-text: #7a4b00;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #12161c;
+        --card: #1b212a;
+        --text: #e6eaf0;
+        --muted: #9aa5b4;
+        --inside: #4fd1c0;
+        --border: #2d3642;
+        --warn-bg: #3a2e10;
+        --warn-text: #ffd98a;
+      }
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
-      background: radial-gradient(circle at 10% 10%, #e9f5ff 0%, var(--bg) 55%);
+      font-family: system-ui, "Segoe UI", sans-serif;
+      background: var(--bg);
       color: var(--text);
     }
-    .container {
-      max-width: 1180px;
-      margin: 0 auto;
-      padding: 28px 18px 40px;
-    }
-    .header {
-      display: flex;
-      align-items: end;
-      justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 20px;
-    }
-    .title {
-      margin: 0;
-      font-size: clamp(1.4rem, 2.5vw, 2rem);
-      letter-spacing: 0.2px;
-    }
-    .subtitle {
-      margin: 6px 0 0;
-      color: var(--muted);
-      font-size: 0.95rem;
-    }
-    .summary {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .pill {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 8px 12px;
-      font-weight: 600;
-      box-shadow: var(--shadow);
-      font-size: 0.9rem;
-    }
-    .pill.online { color: var(--online); }
-    .pill.offline { color: var(--offline); }
-    .grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-    }
-    .panel {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      box-shadow: var(--shadow);
-      overflow: hidden;
-      min-height: 240px;
-    }
-    .panel-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 14px 16px;
-      border-bottom: 1px solid var(--border);
-      font-weight: 700;
-    }
-    .panel-header.online { color: var(--online); background: #ebfffc; }
-    .panel-header.offline { color: var(--offline); background: #fff2f2; }
-    .list {
-      padding: 10px;
-      display: grid;
-      gap: 10px;
-    }
-    .user-card {
-      border: 1px solid var(--border);
+    main { max-width: 760px; margin: 0 auto; padding: 28px 16px 40px; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    h2 { margin: 28px 0 10px; font-size: 1.05rem; }
+    h3 { margin: 0; padding: 12px 16px; font-size: 0.95rem; border-bottom: 1px solid var(--border); }
+    .muted { color: var(--muted); font-size: 0.9rem; margin: 6px 0 0; }
+    .warning {
+      margin: 18px 0 0;
+      padding: 12px 16px;
       border-radius: 10px;
-      padding: 10px;
-      background: #ffffff;
+      background: var(--warn-bg);
+      color: var(--warn-text);
     }
-    .user-name {
-      margin: 0 0 6px;
-      font-size: 1rem;
-      font-weight: 700;
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 12px;
     }
-    .meta {
-      margin: 0;
-      color: var(--muted);
-      font-size: 0.85rem;
-      line-height: 1.4;
+    ul { list-style: none; margin: 0; padding: 0; }
+    li {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 10px 16px;
+      overflow-wrap: anywhere;
     }
-    .empty {
-      padding: 18px;
-      color: var(--muted);
-      font-style: italic;
-    }
-    @media (max-width: 900px) {
-      .grid { grid-template-columns: 1fr; }
-    }
+    li + li { border-top: 1px solid var(--border); }
+    .inside h2, .inside .name { color: var(--inside); font-weight: 600; }
+    .time { color: var(--muted); font-size: 0.9rem; white-space: nowrap; }
+    .empty { margin: 0; padding: 16px; color: var(--muted); }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <div>
-        <h1 class="title">{{ title }}</h1>
-        <p class="subtitle">Last refresh: {{ generated_at }} UTC</p>
-      </div>
-      <div class="summary">
-        <div class="pill">Total: {{ total_count }}</div>
-        <div class="pill online">Online: {{ online_count }}</div>
-        <div class="pill offline">Offline: {{ offline_count }}</div>
-      </div>
-    </div>
+  <main>
+    <h1>{{ title }}</h1>
+    <p class="muted">Page loaded at {{ generated_at }} · last check {{ presence.last_check or 'never' }}</p>
+    {% if presence.stale %}
+    <p class="warning" role="status">The bot has stopped updating this page, so it may be out of date.</p>
+    {% endif %}
 
-    <div class="grid">
-      <section class="panel">
-        <div class="panel-header online">
-          <span>Online</span>
-          <span>{{ online_count }}</span>
-        </div>
-        {% if online %}
-        <div class="list">
-          {% for user in online %}
-          <article class="user-card">
-            <h3 class="user-name">{{ user.display_name }}</h3>
-            <p class="meta">UID: {{ user.user_id }}</p>
-            <p class="meta">Lab: {{ user.lab_name or '-' }}</p>
-            <p class="meta">Entered: {{ user.last_entered_at or '-' }}</p>
-            <p class="meta">Updated: {{ user.updated_at or '-' }}</p>
-          </article>
+    <section class="inside">
+      <h2>In the lab today ({{ presence.inside | length }})</h2>
+      {% for lab, people in labs %}
+      <div class="card">
+        <h3>{{ lab }}</h3>
+        <ul>
+          {% for person in people %}
+          <li>
+            <span class="name">{{ person.name }}</span>
+            {% if person.since %}<span class="time">since {{ person.since }}</span>{% endif %}
+          </li>
           {% endfor %}
-        </div>
-        {% else %}
-        <p class="empty">No one is currently marked as online.</p>
-        {% endif %}
-      </section>
+        </ul>
+      </div>
+      {% else %}
+      <div class="card"><p class="empty">Nobody has been seen in the lab today.</p></div>
+      {% endfor %}
+    </section>
 
-      <section class="panel">
-        <div class="panel-header offline">
-          <span>Offline</span>
-          <span>{{ offline_count }}</span>
-        </div>
-        {% if offline %}
-        <div class="list">
-          {% for user in offline %}
-          <article class="user-card">
-            <h3 class="user-name">{{ user.display_name }}</h3>
-            <p class="meta">UID: {{ user.user_id }}</p>
-            <p class="meta">State: {{ user.status }}</p>
-            <p class="meta">Lab: {{ user.lab_name or '-' }}</p>
-            <p class="meta">Updated: {{ user.updated_at or '-' }}</p>
-          </article>
-          {% endfor %}
-        </div>
-        {% else %}
-        <p class="empty">No users are currently marked as offline.</p>
-        {% endif %}
-      </section>
-    </div>
-  </div>
+    {% for heading, people in others if people %}
+    <section>
+      <h2>{{ heading }} ({{ people | length }})</h2>
+      <ul class="card">
+        {% for person in people %}
+        <li>
+          <span>{{ person.name }}</span>
+          <span class="time">updated {{ person.updated }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endfor %}
+
+    <p class="muted">Exits are only tracked when made with the bot's /exit command.</p>
+  </main>
 </body>
 </html>
 """
-
-
-def _normalize_rows() -> List[Dict[str, Any]]:
-    rows = list_current_status_snapshot()
-    normalized: List[Dict[str, Any]] = []
-    for user_id, username, status, lab_name, last_entered_at, updated_at in rows:
-        display_name = username if username else f"user_{user_id}"
-        normalized.append(
-            {
-                "user_id": user_id,
-                "username": username,
-                "display_name": display_name,
-                "status": status or "unknown",
-                "lab_name": lab_name or "",
-                "last_entered_at": last_entered_at,
-                "updated_at": updated_at,
-            }
-        )
-
-    normalized.sort(key=lambda row: (row["display_name"].lower(), row["user_id"]))
-    return normalized
-
-
-def _split_online_offline(rows: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    online = [row for row in rows if row["status"] == "inside"]
-    offline = [row for row in rows if row["status"] != "inside"]
-    return {"online": online, "offline": offline}
 
 
 def create_app() -> Flask:
@@ -233,35 +140,25 @@ def create_app() -> Flask:
 
     @app.get("/")
     def index():
-        rows = _normalize_rows()
-        split = _split_online_offline(rows)
-        generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now(timezone.utc)
+        presence = load_presence(now)
         return render_template_string(
             PAGE_TEMPLATE,
             title=app.config["DEILABS_WEB_TITLE"],
             refresh_seconds=app.config["DEILABS_WEB_REFRESH_SECONDS"],
-            generated_at=generated_at,
-            total_count=len(rows),
-            online=split["online"],
-            offline=split["offline"],
-            online_count=len(split["online"]),
-            offline_count=len(split["offline"]),
+            generated_at=format_local(now, now),
+            presence=presence,
+            labs=group_by_lab(presence["inside"]),
+            others=[
+                ("Status unknown", presence["unknown"]),
+                ("Not in the lab", presence["outside"]),
+            ],
         )
 
     @app.get("/api/status")
     def api_status():
-        rows = _normalize_rows()
-        split = _split_online_offline(rows)
-        return jsonify(
-            {
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "total": len(rows),
-                "online_count": len(split["online"]),
-                "offline_count": len(split["offline"]),
-                "online": split["online"],
-                "offline": split["offline"],
-            }
-        )
+        now = datetime.now(timezone.utc)
+        return jsonify({"generated_at": now.isoformat(), **load_presence(now)})
 
     @app.get("/health")
     def health():
@@ -272,7 +169,7 @@ def create_app() -> Flask:
 
 def main() -> None:
     app = create_app()
-    host = os.getenv("DEILABS_WEB_HOST", "0.0.0.0")
+    host = os.getenv("DEILABS_WEB_HOST", "127.0.0.1")
     port = int(os.getenv("DEILABS_WEB_PORT", "8080"))
     app.run(host=host, port=port, debug=False)
 

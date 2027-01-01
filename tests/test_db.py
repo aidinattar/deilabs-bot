@@ -124,3 +124,16 @@ def test_list_current_status_users(tmp_path, monkeypatch):
     users = set(db.list_current_status_users())
     assert ("10", "user10") in users
     assert ("20", None) in users
+
+
+def test_reset_stale_inside_only_touches_previous_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "deilabs.sqlite3")
+    db.init_db(force=True)
+    db.update_current_status("1", "old", "inside", "LAB", "2026-12-22T09:00:00.5+00:00")
+    db.update_current_status("2", "new", "inside", "LAB", "2026-12-23T08:00:00.5+00:00")
+
+    assert db.reset_stale_inside("2026-12-22T23:00:00+00:00") == 1
+    assert {row[1]: row[2] for row in db.list_current_status_snapshot()} == {
+        "old": "outside",
+        "new": "inside",
+    }

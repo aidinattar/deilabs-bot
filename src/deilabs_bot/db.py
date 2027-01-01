@@ -57,6 +57,18 @@ def init_db(force: bool = False) -> None:
                 last_entered_at TEXT,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+
+            -- Users already told that their session expired. Automatic checks
+            -- skip them until a new session is uploaded or a command works.
+            CREATE TABLE IF NOT EXISTS session_alerts (
+                user_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
         conn.commit()
@@ -180,17 +192,85 @@ def list_current_status_snapshot() -> List[Tuple[str, Optional[str], str, Option
 
 
 def reset_all_statuses(status: str = "outside") -> int:
+    """Reset everyone; users with an expired session stay unknown."""
     init_db()
     with closing(_connect()) as conn:
         cursor = conn.execute(
             """
             UPDATE current_status
-            SET status = ?, lab_name = NULL, last_entered_at = NULL, updated_at = datetime('now')
+            SET status = CASE
+                    WHEN user_id IN (SELECT user_id FROM session_alerts) THEN 'unknown'
+                    ELSE ?
+                END,
+                lab_name = NULL, last_entered_at = NULL, updated_at = datetime('now')
             """,
             (status,),
         )
         conn.commit()
     return cursor.rowcount
+
+
+def reset_stale_inside(day_start_utc: str) -> int:
+    """
+    Reset users still inside since before `day_start_utc` (ISO, UTC).
+
+    Covers the midnight reset being missed because the bot was not running.
+    """
+    init_db()
+    with closing(_connect()) as conn:
+        cursor = conn.execute(
+            """
+            UPDATE current_status
+            SET status = 'outside', lab_name = NULL, last_entered_at = NULL, updated_at = datetime('now')
+            WHERE status = 'inside' AND last_entered_at < ?
+            """,
+            (day_start_utc,),
+        )
+        conn.commit()
+    return cursor.rowcount
+
+
+def add_session_alert(user_id: str) -> None:
+    """Remember that the user knows their session has expired."""
+    init_db()
+    with closing(_connect()) as conn:
+        conn.execute("INSERT OR IGNORE INTO session_alerts (user_id) VALUES (?)", (user_id,))
+        conn.commit()
+
+
+def clear_session_alert(user_id: str) -> None:
+    init_db()
+    with closing(_connect()) as conn:
+        conn.execute("DELETE FROM session_alerts WHERE user_id = ?", (user_id,))
+        conn.commit()
+
+
+def list_session_alerts() -> set[str]:
+    init_db()
+    with closing(_connect()) as conn:
+        rows = conn.execute("SELECT user_id FROM session_alerts").fetchall()
+    return {row["user_id"] for row in rows}
+
+
+def set_last_check(timestamp: str) -> None:
+    """Record that the scheduler is alive."""
+    init_db()
+    with closing(_connect()) as conn:
+        conn.execute(
+            """
+            INSERT INTO meta (key, value) VALUES ('last_check', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (timestamp,),
+        )
+        conn.commit()
+
+
+def get_last_check() -> Optional[str]:
+    init_db()
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'last_check'").fetchone()
+    return row["value"] if row else None
 
 
 if __name__ == "__main__":
